@@ -27,6 +27,6 @@ class ActionItemResponse(ActionItemBase):
     id: int
     meeting_id: int
     completed: bool
-    created_at: datetime
+    created_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)

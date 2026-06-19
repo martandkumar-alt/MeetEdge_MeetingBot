@@ -1,10 +1,13 @@
-# Environment and secrets
+# Environment and secrets — NEVER commit these
 .env
 .env.local
+.env.prod
 *.env
 backend/.env
 backend/token.json
 backend/credentials.json
+backend/google_credentials/
+nginx/certs/
 
 # Python
 __pycache__/

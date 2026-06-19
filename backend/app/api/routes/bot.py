@@ -22,15 +22,21 @@ async def recall_webhook(request: Request, background_tasks: BackgroundTasks):
 
     event_type = payload.get("event")
     data = payload.get("data", {})
-    bot_id = data.get("bot_id")
-    
-    logger.info("recall_webhook_received", event_type=event_type, bot_id=bot_id)
+    # Recall.ai may send bot_id at the top level or inside data
+    bot_id = data.get("bot_id") or payload.get("bot_id")
+
+    logger.info("recall_webhook_received", event_type=event_type, bot_id=bot_id, payload_keys=list(payload.keys()))
 
     if event_type == "bot.status_change" and bot_id:
-        status_code = data.get("status", {}).get("code")
-        
+        # Recall.ai sends status as either a dict {"code": "done"} or a plain string
+        raw_status = data.get("status", {})
+        if isinstance(raw_status, dict):
+            status_code = raw_status.get("code", "")
+        else:
+            status_code = str(raw_status)
+
         # When bot is done or fatal, fetch transcript and process
-        if status_code in ["done", "fatal"]:
+        if status_code in ["done", "fatal", "recording_done"]:
             logger.info("bot_completed_via_webhook", bot_id=bot_id, status=status_code)
             
             # Find the meeting associated with this bot_id

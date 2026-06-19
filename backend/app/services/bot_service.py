@@ -20,7 +20,8 @@ class BotService:
         # We will need the user to provide this key in the .env later,
         # but for now we expect it in config.
         self.api_key = getattr(settings, "recall_api_key", None)
-        self.base_url = "https://ap-northeast-1.recall.ai/api/v1/bot"
+        region = getattr(settings, "recall_api_region", "us-west-2")
+        self.base_url = f"https://{region}.recall.ai/api/v1/bot"
         self.headers = {
             "Authorization": f"Token {self.api_key}",
             "Content-Type": "application/json"
@@ -54,6 +55,10 @@ class BotService:
         payload = {
             "meeting_url": meet_url,
             "bot_name": "MeetEdge Assistant",
+            "recording_config": {
+                "transcript": {},
+                "video_mixed_mp4": {}
+            },
             "metadata": {
                 "internal_meeting_id": meeting_id
             }
@@ -117,32 +122,105 @@ class BotService:
         logger.info("bot_fetching_transcript", bot_id=bot_id, meeting_id=meeting_id)
         transcript_url = f"{self.base_url}/{bot_id}"
         
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             try:
-                # Recall.ai might take a few seconds to process the transcript after the bot leaves.
-                # We'll try up to 3 times with a short delay.
+                # Poll up to 5 times waiting for Recall.ai to finish processing
                 data = {}
-                for attempt in range(3):
+                for attempt in range(5):
                     response = await client.get(transcript_url, headers=self.headers, timeout=10.0)
                     response.raise_for_status()
                     data = response.json()
-                    
-                    if data.get("transcripts"):
-                        break
-                    
-                    if attempt < 2:
-                        logger.info("bot_transcript_not_ready_retrying", bot_id=bot_id, attempt=attempt+1)
-                        await asyncio.sleep(5)
 
-                # Format transcript from chunks
-                # Recall API returns a list of dictionaries in 'transcripts'
-                transcripts_list = data.get("transcripts", [])
-                
-                # If there are no transcripts from Recall (or it's still processing),
-                # attempt a local transcription fallback (if a recorded file path exists)
-                if not transcripts_list:
+                    # Check if transcript media shortcut has a download URL
+                    recordings = data.get("recordings", [])
+                    transcript_url_from_recording = None
+                    video_download_url = None
+                    if recordings:
+                        shortcuts = recordings[0].get("media_shortcuts", {})
+                        t = shortcuts.get("transcript")
+                        if t and t.get("data"):
+                            transcript_url_from_recording = (
+                                t["data"].get("download_url")
+                                or t["data"].get("transcript_download_url")
+                            )
+                        vm = shortcuts.get("video_mixed")
+                        if vm and vm.get("data", {}).get("download_url"):
+                            video_download_url = vm["data"]["download_url"]
+
+                    if transcript_url_from_recording or data.get("transcripts"):
+                        break
+
+                    if attempt < 4:
+                        logger.info("bot_transcript_not_ready_retrying", bot_id=bot_id, attempt=attempt+1)
+                        await asyncio.sleep(10)
+
+                transcript_text = ""
+                transcript_language = "en"
+
+                # Priority 1: Recall.ai managed transcript download URL
+                if transcript_url_from_recording:
+                    logger.info("bot_downloading_recall_transcript", bot_id=bot_id)
+                    tr = await client.get(transcript_url_from_recording, follow_redirects=True, timeout=30.0)
+                    tr.raise_for_status()
+                    tr_data = tr.json()
+                    # Format: list of {speaker, words: [{text, start_time, end_time}]}
+                    if isinstance(tr_data, list):
+                        parts = []
+                        for seg in tr_data:
+                            speaker = seg.get("speaker", "")
+                            words = " ".join(w.get("text", "") for w in seg.get("words", []))
+                            parts.append(f"{speaker}: {words}" if speaker else words)
+                        transcript_text = " ".join(parts)
+                    else:
+                        transcript_text = str(tr_data)
+
+                # Priority 2: Legacy v1 transcripts array
+                elif data.get("transcripts"):
+                    transcripts_list = data["transcripts"]
+                    words = []
+                    for entry in transcripts_list:
+                        words.extend(entry.get("words", []))
+                    transcript_text = " ".join([w.get("text", "") for w in words])
+
+                # Priority 3: Download video + Groq Whisper transcription
+                elif video_download_url:
+                    logger.info("bot_transcribing_via_whisper", bot_id=bot_id)
+                    import subprocess, tempfile
+                    video_resp = await client.get(video_download_url, follow_redirects=True)
+                    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as vf:
+                        vf.write(video_resp.content)
+                        video_path = vf.name
+                    audio_path = video_path.replace(".mp4", ".mp3")
+                    proc = subprocess.run(
+                        ["ffmpeg", "-y", "-i", video_path, "-vn", "-acodec", "mp3", "-ar", "16000", "-ac", "1", audio_path],
+                        capture_output=True
+                    )
+                    if proc.returncode == 0:
+                        try:
+                            from groq import Groq
+                            from app.core.config import get_settings as _gs
+                            groq_key = getattr(_gs(), "groq_api_key", None)
+                            if groq_key:
+                                gc = Groq(api_key=groq_key)
+                                with open(audio_path, "rb") as af:
+                                    t_result = gc.audio.transcriptions.create(
+                                        model="whisper-large-v3",
+                                        file=af,
+                                        response_format="text"
+                                    )
+                                transcript_text = str(t_result)
+                        except Exception as e:
+                            logger.error("whisper_transcription_failed", error=str(e))
+                    import os
+                    for p in [video_path, audio_path]:
+                        try:
+                            os.unlink(p)
+                        except Exception:
+                            pass
+
+                # Priority 4: Meeting transcript_path fallback
+                if not transcript_text:
                     logger.info("bot_no_transcript_from_recall", bot_id=bot_id)
-                    # Try fallback: use Meeting.transcript_path if present
                     async with AsyncSessionLocal() as session:
                         stmt = select(Meeting).where(Meeting.id == meeting_id)
                         result = await session.execute(stmt)
@@ -150,24 +228,15 @@ class BotService:
                         if meeting and meeting.transcript_path:
                             try:
                                 ts = TranscriptionService()
-                                # request both Hindi and English as hints
                                 res = await ts.transcribe_audio(meeting.transcript_path, languages=["hi-IN", "en-US"])
                                 transcript_text = res.get("text", "")
+                                transcript_language = res.get("language", "en")
                             except Exception as e:
                                 logger.error("fallback_transcription_failed", meeting_id=meeting_id, error=str(e))
-                                transcript_text = ""
-                        else:
-                            transcript_text = ""
 
-                    if not transcript_text:
-                        logger.info("bot_no_transcript_captured", bot_id=bot_id)
-                        return False
-
-                words = []
-                for entry in transcripts_list:
-                    words.extend(entry.get("words", []))
-                    
-                transcript_text = " ".join([w.get("text", "") for w in words])
+                if not transcript_text:
+                    logger.info("bot_no_transcript_captured", bot_id=bot_id)
+                    return False
                 
                 if transcript_text:
                     logger.info("bot_saving_transcript", length=len(transcript_text))
@@ -206,7 +275,10 @@ class BotService:
 
                                 if llm and llm.available:
                                     try:
-                                        llm_result = llm.summarize_and_extract(transcript_text, attendees)
+                                        # Run the sync LLM call in a thread so it doesn't block the event loop
+                                        llm_result = await asyncio.to_thread(
+                                            llm.summarize_and_extract, transcript_text, attendees, transcript_language
+                                        )
                                         if llm_result:
                                             summary = llm_result.get("summary")
                                             key_points = llm_result.get("key_points") or []

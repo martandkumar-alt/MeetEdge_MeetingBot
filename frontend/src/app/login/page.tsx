@@ -163,10 +163,23 @@ export default function LoginPage() {
                 </div>
                 <div className="relative flex justify-center text-sm">
                   <span className="px-2 bg-surface-elevated text-text-secondary">
-                    Test Accounts (user1-user5)
+                    Quick login
                   </span>
                 </div>
               </div>
+              <div className="mt-4 grid grid-cols-2 gap-2">
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => { setEmail(`user${n}@example.com`); setPassword("password123"); }}
+                    className="py-1.5 px-3 rounded-lg text-xs bg-surface/50 border border-white/10 text-text-secondary hover:text-white hover:border-brand-primary/40 transition-all"
+                  >
+                    user{n}@example.com
+                  </button>
+                ))}
+              </div>
+              <p className="text-center text-xs text-text-secondary/50 mt-2">password: password123</p>
             </div>
           </form>
         </div>

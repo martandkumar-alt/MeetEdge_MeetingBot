@@ -109,14 +109,19 @@ class TranscriptionService:
             # The recommended modern call is openai.Audio.transcribe; older SDKs
             # used different signatures. We'll try the common pattern.
             with open(file_path, "rb") as fh:
-                # Use 'whisper-1' which is multi-lingual and good for mixed audio
-                resp = self.openai.Audio.transcribe("whisper-1", fh)
+                # verbose_json gives us segments + detected language (e.g. "hindi", "english")
+                resp = self.openai.Audio.transcribe(
+                    "whisper-1", fh,
+                    response_format="verbose_json"
+                )
 
             # Response formats vary. Try to extract best-effort
             text = ""
             segments: List[Dict] = []
+            detected_language = "en"
             if isinstance(resp, dict):
                 text = resp.get("text") or resp.get("transcript") or ""
+                detected_language = resp.get("language", "en")
                 segs = resp.get("segments") or []
                 for s in segs:
                     segments.append({
@@ -128,7 +133,7 @@ class TranscriptionService:
                 # Fallback: try string repr
                 text = str(resp)
 
-            return {"text": text, "segments": segments}
+            return {"text": text, "segments": segments, "language": detected_language}
         except Exception as e:
             logger.exception("openai_transcription_failed", exc_info=e)
             return {"text": "", "segments": []}

@@ -47,7 +47,7 @@ class CalendarService:
             if ep.get("entryPointType") == "video" and ep.get("uri"):
                 return ep["uri"]
         for field in [event.get("description") or "", event.get("location") or ""]:
-            match = re.search(r"https?://meet\.google\.com/[a-z\-]+", field, re.I)
+            match = re.search(r"https?://meet\.google\.com/[a-zA-Z0-9\-]+", field)
             if match:
                 return match.group(0)
         return None

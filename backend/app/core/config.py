@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     smtp_username: str | None = None
     smtp_password: str | None = None
     smtp_from_email: str = "noreply@meetedge.local"
+    # Production domain — used for CORS and webhook URL generation
+    app_domain: str = "http://localhost:3000"
+    # Comma-separated list of extra allowed CORS origins (e.g. https://meet.yourdomain.com)
+    extra_cors_origins: str = ""
     slack_bot_token: str | None = None
     # Gmail / Pub/Sub (see GMAIL_SETUP.md)
     gmail_pubsub_topic: str | None = None
@@ -35,6 +39,8 @@ class Settings(BaseSettings):
     google_bot_password: str | None = None
     audio_device: str | None = None
     recall_api_key: str | None = None
+    # Recall.ai region: us-west-2, ap-northeast-1, eu-west-1 (check your Recall dashboard)
+    recall_api_region: str = "us-west-2"
     openai_api_key: str | None = None
     groq_api_key: str | None = None
 

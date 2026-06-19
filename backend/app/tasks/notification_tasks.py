@@ -52,11 +52,11 @@ def send_upcoming_reminders():
     return asyncio.run(run())
 
 
-@celery_app.task(name="app.tasks.notification_tasks.send_summary_notification")
-def send_summary_notification(meeting_id: str):
+@celery_app.task(name="app.tasks.notification_tasks.send_summary_notification", bind=True, max_retries=3)
+def send_summary_notification(self, meeting_id: int):
     async def run():
         try:
-            mid = int(meeting_id)
+            mid = int(meeting_id)  # safe coercion in case Celery serializes as string
             async with AsyncSessionLocal() as session:
                 stmt = select(Meeting).options(selectinload(Meeting.attendees)).where(Meeting.id == mid)
                 result = await session.execute(stmt)

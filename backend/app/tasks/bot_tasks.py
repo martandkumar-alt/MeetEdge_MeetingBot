@@ -7,8 +7,6 @@ from app.models.meeting import Meeting
 from app.tasks.celery_app import celery_app
 from app.services.bot_service import BotService
 from app.utils.datetime_utils import utcnow
-from app.tasks.celery_app import celery_app
-from app.services.bot_service import BotService
 
 logger = structlog.get_logger()
 
@@ -25,16 +23,27 @@ def join_meeting_bot(self, meeting_id: int):
             bot = BotService()
             bot_id = await bot.create_bot(meeting_id)
             
-            # Save the bot_id to meeting record so we can poll for it
+            from sqlalchemy import update
+            from app.core.database import AsyncSessionLocal
             if bot_id:
+                # Success — save bot_id so check_bot_status can poll it
                 bot_created = True
-                from sqlalchemy import update
-                from app.core.database import AsyncSessionLocal
                 async with AsyncSessionLocal() as session:
                     await session.execute(
                         update(Meeting)
                         .where(Meeting.id == meeting_id)
                         .values(recall_bot_id=bot_id)
+                    )
+                    await session.commit()
+            else:
+                # create_bot returned None (e.g. wrong region, network error)
+                # Revert to 'scheduled' so the next minute's check can retry
+                logger.error("bot_creation_returned_none", meeting_id=meeting_id)
+                async with AsyncSessionLocal() as session:
+                    await session.execute(
+                        update(Meeting)
+                        .where(Meeting.id == meeting_id)
+                        .values(status="scheduled")
                     )
                     await session.commit()
         except Exception as e:
@@ -58,7 +67,8 @@ def join_meeting_bot(self, meeting_id: int):
     try:
         asyncio.run(run())
     except Exception as e:
-        pass # Already logged and reraised in run()
+        logger.error("join_meeting_bot_failed", meeting_id=meeting_id, error=str(e))
+        raise  # Let Celery mark the task as FAILED so it's visible in monitoring
 
 @celery_app.task(name="app.tasks.bot_tasks.check_upcoming_meetings_for_bot")
 def check_upcoming_meetings_for_bot():
@@ -85,15 +95,19 @@ def check_upcoming_meetings_for_bot():
                 meetings = result.scalars().all()
                 
                 dispatched = 0
+                meeting_ids_to_dispatch = []
                 for meeting in meetings:
                     logger.info("dispatching_bot", meeting_id=meeting.id, title=meeting.title)
-                    # We update status to 'in_progress' so we don't dispatch twice
+                    # Mark as in_progress BEFORE dispatching to prevent double-dispatch
                     meeting.status = "in_progress"
-                    join_meeting_bot.delay(meeting.id)
+                    meeting_ids_to_dispatch.append(meeting.id)
                     dispatched += 1
-                    
+
+                # Commit status change first, THEN dispatch tasks
                 if dispatched > 0:
                     await session.commit()
+                    for mid in meeting_ids_to_dispatch:
+                        join_meeting_bot.delay(mid)
             
             return dispatched
         finally:
@@ -139,8 +153,8 @@ def check_bot_status():
                 async with httpx.AsyncClient() as client:
                     for meeting in meetings:
                         try:
-                            # Check status from Recall API
-                            url = f"https://ap-northeast-1.recall.ai/api/v1/bot/{meeting.recall_bot_id}"
+                            # Check status from Recall API (use configured region via bot_service.base_url)
+                            url = f"{bot_service.base_url}/{meeting.recall_bot_id}"
                             resp = await client.get(url, headers=bot_service.headers, timeout=5.0)
                             if resp.status_code == 200:
                                 bot_data = resp.json()
